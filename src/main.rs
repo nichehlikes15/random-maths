@@ -1,12 +1,11 @@
 use std::time::Instant;
-use iced::{Alignment, Element, Length, Task};
 use iced::{
-    futures::TryFutureExt,
-    widget::{button, center, column, row, text, text_input},
+    Alignment, Element, Length, futures::TryFutureExt, task::Task, widget::{button, center, column, container, row, stack, text, text_input}
 };
 use rand::Rng;
 use sqlx::SqlitePool;
 use bcrypt::{hash, DEFAULT_COST};
+use keybinds::{Keybinds, KeyInput, Key, Mods};
 
 mod database;
 
@@ -15,6 +14,7 @@ pub fn main() -> iced::Result {
 }
 
 struct App {
+    error: String,
     question: String,
     answer: i32,
 
@@ -43,6 +43,7 @@ enum Message {
 
     ButtonClicked,
     Saved(Result<(), String>),
+    Checked(Result<bool, String>),
     Connected(Result<sqlx::SqlitePool, String>),
 }
 
@@ -51,6 +52,7 @@ impl Default for App {
     fn default() -> Self {
         let (q, a) = generate_sum();
         Self {
+            error: String::new(),
             question: q,
             answer: a,
 
@@ -78,9 +80,30 @@ impl App {
             Message::PasswordChanged(input) => self.password_input = input,
             Message::Login => {
                 if !self.username_input.trim().is_empty() && !self.password_input.trim().is_empty() {
-                    self.user_name = Some(self.username_input.clone());
-                    self.username_input.clear();
-                    self.timer = Instant::now();
+                    if let Some(pool) = self.pool.clone() {
+                        let username = self.username_input.clone();
+                        let password = self.password_input.clone();
+
+                        return Task::perform(
+                            async move {
+                                database::check(username, password, &pool)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::Checked,
+                        );
+                    } else {
+                        println!("Shit hit the fan 2.0.1")
+                    }
+                    
+                    if self.pool.is_none() {
+                        return Task::perform(
+                            database::pool("sqlite://./sqlite.db").map_err(|f| f.to_string()),
+                            Message::Connected,
+                        );
+                    }
+
+                    return Task::none()
                 } else {
                     println!("You must submit both a username and a password!")
                 }
@@ -122,6 +145,7 @@ impl App {
                     self.user_name = Some(self.username_input.clone());
                     self.username_input.clear();
                     self.timer = Instant::now();
+                    println!("timer started");
 
                     return Task::none()
                 } else {
@@ -137,6 +161,7 @@ impl App {
                     if user_answer == self.answer {
                         self.answer_text = "Correct!".to_owned();
                         self.correct_answers += 1;
+                        println!("{}", self.correct_answers)
                     } else {
                         self.answer_text = format!("Incorrect! Answer was {}", self.answer);
                         self.incorrect_answers += 1;
@@ -155,28 +180,51 @@ impl App {
                 if r.is_ok() {
                     println!("saved")
                 } else if let Err(e) = r {
-                    println!("shit hit the fan: {:?}", e)
+                    println!("shit hit the fan saved: {:?}", e)
                 }
             },
+            Message::Checked(r) => {
+                match r {
+                    Ok(true) => {
+                        println!("Login successful");
+                        self.user_name = Some(self.username_input.clone());
+                        self.username_input.clear();
+                        self.timer = Instant::now();
+                        println!("timer started");
+                    }
+
+                    Ok(false) => {
+                        println!("Invalid username or password");
+                        self.error = "Invaild username or password".to_owned();
+                        self.user_name = None;
+                    }
+
+                    Err(e) => {
+                        println!("shit hit the fan checked: {:?}", e);
+                        self.user_name = None;
+                    }
+                }
+            }
             Message::Connected(r) => {
                 if let Ok(pool) = r {
                     self.pool = Some(pool)
                 } else if let Err(e) = r {
-                    println!("error: {:?}", e)
+                    println!("shit hit the fan connected: {:?}", e)
                 }
             }
         };
-        if self.correct_answers >= 2
+        if self.correct_answers >= 10
             && let Some(pool) = self.pool.clone()
             && let Some(username) = self.user_name.clone()
             && let Some(password) = self.password.clone()
         {
+            println!("2 answered");
             self.correct_answers = 0;
             let e = self.timer.elapsed().as_secs_f32();
             dbg!(e);
             self.timer = Instant::now();
             return Task::perform(
-                database::update(username, password, e, &pool).map_err(|f| f.to_string()),
+                database::update(username, password, e, pool.clone()).map_err(|f| f.to_string()),
                 Message::Saved,
             );
         }
@@ -197,6 +245,9 @@ impl App {
                 column![
                     // Title
                     text("Login").size(32),
+
+                    // Error
+                    container(text(&self.error)),
 
                     // Username
                     column![
@@ -239,6 +290,19 @@ impl App {
             .into();
         };
 
+        //STATS
+        let stats = container(
+            column![
+                text(format!("Correct: {}", self.correct_answers)),
+                text(format!("Incorrect: {}", self.incorrect_answers)),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Start),
+        )
+        .padding(12)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start);
+
         //MAIN QUESTION PAGE
 
         let content = column![
@@ -261,10 +325,15 @@ impl App {
             button("Submit Answer")
                 .padding([10, 20])
                 .on_press(Message::ButtonClicked),
+                .
         ]
         .spacing(10)
         .align_x(Alignment::Center);
-        center(content).padding(20).into()
+        stack![
+            center(content).padding(20),
+            stats,
+        ]
+        .into()
     }
 }
 
